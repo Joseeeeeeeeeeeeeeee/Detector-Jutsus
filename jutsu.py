@@ -156,17 +156,15 @@ HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
 VisionRunningMode = mp.tasks.vision.RunningMode
 
 options = HandLandmarkerOptions(
-    base_options=BaseOptions(
-        model_asset_path=str(MODEL_PATH)
-    ),
+    base_options=BaseOptions(model_asset_path=str(MODEL_PATH)),
     running_mode=VisionRunningMode.VIDEO,
-    num_hands=2
+    num_hands=2,
+    min_hand_detection_confidence=0.4,
+    min_hand_presence_confidence=0.4,
+    min_hand_tracking_confidence=0.6
 )
 
-
-# --------------------------------
 # CÁMARA
-# --------------------------------
 
 cap = cv.VideoCapture(0)
 
@@ -174,7 +172,7 @@ if not cap.isOpened():
     raise SystemExit("No se pudo abrir la cámara.")
 
 cv.namedWindow("Grabador de Jutsus", cv.WINDOW_NORMAL)
-cv.resizeWindow("Grabador de Jutsus", 1000, 700)
+cv.resizeWindow("Grabador de Jutsus", 1200, 700)
 
 recording = False
 
@@ -192,193 +190,102 @@ last_timestamp = -1
 # BUCLE PRINCIPAL
 # --------------------------------
 
-with HandLandmarker.create_from_options(options) as landmarker:
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17),
+]
 
-    while True:
 
-        ret, frame = cap.read()
+def grabar(options, sample_number):
+    recording = False
+    sample_rows = []
+    sample_images = []
 
-        if not ret:
-            print("No se pudo recibir el fotograma.")
-            break
+    frame_index = 0
+    sample_start_time = 0.0
 
-        # Copia sin dibujos para guardar las imágenes originales
-        frame_original = frame.copy()
+    start_time = time.monotonic()
+    last_timestamp = -1
 
-        rgb_frame = cv.cvtColor(
-            frame,
-            cv.COLOR_BGR2RGB
-        )
+    with HandLandmarker.create_from_options(options) as landmarker:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                print("No se pudo recibir el fotograma.")
+                break
 
-        mp_image = mp.Image(
-            image_format=mp.ImageFormat.SRGB,
-            data=rgb_frame
-        )
+            frame_original = frame.copy()
+            rgb_frame = cv.cvtColor(frame, cv.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
-        timestamp_ms = int(
-            (time.monotonic() - start_time) * 1000
-        )
+            timestamp_ms = int((time.monotonic() - start_time) * 1000)
+            timestamp_ms = max(timestamp_ms, last_timestamp + 1)
+            last_timestamp = timestamp_ms
 
-        timestamp_ms = max(timestamp_ms, last_timestamp + 1)
-        last_timestamp = timestamp_ms
-
-        result = landmarker.detect_for_video(
-            mp_image,
-            timestamp_ms
-        )
-
-        cantidad_manos = len(result.hand_landmarks)
-
-        # --------------------------------
-        # GRABAR DATOS
-        # --------------------------------
-
-        if recording:
-
-            frame_index += 1
-
-            if cantidad_manos > 0:
-
-                vector = obtener_vector(result)
-
-                tiempo_muestra = int(
-                    (time.monotonic() - sample_start_time) * 1000
-                )
-
-                sample_rows.append([
-                    frame_index,
-                    tiempo_muestra,
-                    cantidad_manos
-                ] + vector)
-
-                roi = recortar_manos(
-                    frame_original,
-                    result.hand_landmarks
-                )
-
-                if roi is not None:
-                    sample_images.append((frame_index, roi))
-
-        # --------------------------------
-        # DIBUJAR LANDMARKS
-        # --------------------------------
-
-        h, w = frame.shape[:2]
-
-        HAND_CONNECTIONS = [
-            (0, 1), (1, 2), (2, 3), (3, 4),
-            (0, 5), (5, 6), (6, 7), (7, 8),
-            (5, 9), (9, 10), (10, 11), (11, 12),
-            (9, 13), (13, 14), (14, 15), (15, 16),
-            (13, 17), (17, 18), (18, 19), (19, 20),
-            (0, 17)
-        ]
-
-        for hand in result.hand_landmarks:
-
-            points = []
-
-            for landmark in hand:
-
-                x = int(landmark.x * w)
-                y = int(landmark.y * h)
-
-                points.append((x, y))
-
-            for start, end in HAND_CONNECTIONS:
-
-                cv.line(
-                    frame,
-                    points[start],
-                    points[end],
-                    (0, 255, 0),
-                    2
-                )
-
-            for point in points:
-
-                cv.circle(
-                    frame,
-                    point,
-                    4,
-                    (0, 0, 255),
-                    -1
-                )
-
-        # --------------------------------
-        # INFORMACIÓN EN PANTALLA
-        # --------------------------------
-
-        estado = "GRABANDO" if recording else "ESPERANDO"
-
-        cv.putText(
-            frame,
-            f"Etiqueta: {ETIQUETA}",
-            (10, 30),
-            cv.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 0),
-            2
-        )
-
-        cv.putText(
-            frame,
-            f"Estado: {estado}",
-            (10, 60),
-            cv.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (0, 0, 255) if recording else (0, 255, 0),
-            2
-        )
-
-        cv.imshow("Grabador de Jutsus", frame)
-
-        # --------------------------------
-        # CONTROLES
-        # --------------------------------
-
-        key = cv.waitKey(1) & 0xFF
-
-        # R: comenzar grabación
-        if key == ord("r") and not recording:
-
-            recording = True
-
-            sample_rows = []
-            sample_images = []
-
-            frame_index = 0
-            sample_start_time = time.monotonic()
-
-            print("Grabación iniciada.")
-
-        # S: detener y guardar
-        elif key == ord("s") and recording:
-
-            recording = False
-
-            sample_number = guardar_muestra(
-                sample_number,
-                sample_rows,
-                sample_images
-            )
-
-            sample_rows = []
-            sample_images = []
-
-        # Q: salir
-        elif key == ord("q"):
+            result = landmarker.detect_for_video(mp_image, timestamp_ms)
+            cantidad_manos = len(result.hand_landmarks)
 
             if recording:
+                frame_index += 1
+                if cantidad_manos > 0:
+                    vector = obtener_vector(result)
+                    tiempo_muestra = int((time.monotonic() - sample_start_time) * 1000)
+                    sample_rows.append([frame_index, tiempo_muestra, cantidad_manos] + vector)
 
-                sample_number = guardar_muestra(
-                    sample_number,
-                    sample_rows,
-                    sample_images
-                )
+                    roi = recortar_manos(frame_original, result.hand_landmarks)
+                    if roi is not None:
+                        sample_images.append((frame_index, roi))
 
-            break
+            h, w = frame.shape[:2]
+            for hand in result.hand_landmarks:
+                points = [
+                    (int(landmark.x * w), int(landmark.y * h))
+                    for landmark in hand
+                ]
+
+                for start, end in HAND_CONNECTIONS:
+                    cv.line(frame, points[start], points[end], (0, 255, 0), 2)
+
+                for point in points:
+                    cv.circle(frame, point, 4, (0, 0, 255), -1)
+
+            estado = "GRABANDO" if recording else "ESPERANDO"
+            cv.putText(frame, f"Etiqueta: {ETIQUETA}", (10, 30), cv.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+            cv.putText(frame, f"Estado: {estado}", (10, 60), cv.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+            cv.imshow("Grabador de Jutsus", frame)
+
+            key = cv.waitKey(1) & 0xFF
+
+            if key == ord("r") and not recording:
+                recording = True
+                sample_rows = []
+                sample_images = []
+                frame_index = 0
+                sample_start_time = time.monotonic()
+                print("Grabacion Iniciada")
+
+            elif key == ord("s") and recording:
+                recording = False
+                sample_number = guardar_muestra(sample_number, sample_rows, sample_images)
+                sample_rows = []
+                sample_images = []
+
+            elif key == ord("q"):
+                if recording:
+                    sample_number = guardar_muestra(sample_number, sample_rows, sample_images)
+                break
 
 
+def identificar():
+
+    return None
+
+#Funciones
+
+grabar(options, sample_number)
 cap.release()
 cv.destroyAllWindows()
