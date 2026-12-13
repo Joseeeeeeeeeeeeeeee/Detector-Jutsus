@@ -1,0 +1,269 @@
+#Librerias
+import csv, random, time
+from pathlib import Path
+import cv2 as cv
+import mediapipe as mp, numpy as np, pandas as pd
+import tensorflow as tf
+import matplotlib.pyplot as plt
+import joblib
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.metrics import (accuracy_score, precision_score, recall_score,
+                             f1_score, classification_report, ConfusionMatrixDisplay)
+
+#Item 1: Preparacion y Configuracion
+
+BASE = Path(__file__).resolve().parent
+MODEL_TASK = BASE / "jutsu.task"
+DATASET = BASE / "dataset"
+OUT = BASE / "resultados"
+SEED, EPOCHS, BATCH, LR = 42, 40, 32, 0.001
+IMAGE_SIZE = (128, 128)
+N_FEATURES = 126
+MLP_FILE, CNN_FILE = OUT/"modelo_mlp.keras", OUT/"modelo_cnn.keras"
+SCALER_FILE, ENCODER_FILE = OUT/"escalador_mlp.joblib", OUT/"codificador_mlp.joblib"
+COLS = [f"{s}_{i}_{c}" for s in ("left","right") for i in range(21) for c in ("x","y","z")]
+CONNECTIONS = [(0,1),(1,2),(2,3),(3,4),(0,5),(5,6),(6,7),(7,8),
+ (5,9),(9,10),(10,11),(11,12),(9,13),(13,14),(14,15),(15,16),
+ (13,17),(17,18),(18,19),(19,20),(0,17)]
+random.seed(SEED); np.random.seed(SEED); tf.random.set_seed(SEED)
+
+#Item 2: Pipeline y Modelo 
+
+def crear_detector():
+
+    if not MODEL_TASK.is_file():
+        raise FileNotFoundError(f"No se encontró {MODEL_TASK}. Guarda jutsu.task junto al script.")
+
+    opts = mp.tasks.vision.HandLandmarkerOptions(
+        base_options=mp.tasks.BaseOptions(model_asset_path=str(MODEL_TASK)),
+        running_mode=mp.tasks.vision.RunningMode.VIDEO, num_hands=2,
+        min_hand_detection_confidence=.5, min_hand_presence_confidence=.5,
+        min_tracking_confidence=.5)
+    return mp.tasks.vision.HandLandmarker.create_from_options(opts)
+
+def extraer_landmarks(result):
+    if len(result.hand_landmarks) != 2: return None
+    hands = {"Left": None, "Right": None}
+    for i, hand in enumerate(result.hand_landmarks):
+        side = result.handedness[i][0].category_name if i < len(result.handedness) and result.handedness[i] else None
+        if side not in hands or hands[side] is not None: return None
+        vals = [v for p in hand for v in (float(p.x),float(p.y),float(p.z))]
+        if len(vals) != 63: return None
+        hands[side] = vals
+    if hands["Left"] is None or hands["Right"] is None: return None
+    return np.asarray(hands["Left"]+hands["Right"], dtype=np.float32)    
+
+def dibujar(frame, result):
+    h,w = frame.shape[:2]
+    for hand in result.hand_landmarks:
+        pts=[(int(p.x*w),int(p.y*h)) for p in hand]
+        for a,b in CONNECTIONS: cv.line(frame,pts[a],pts[b],(0,255,0),2)
+        for p in pts: cv.circle(frame,p,4,(0,0,255),-1)
+
+def recortar(frame, hands, margin=35):
+    h,w=frame.shape[:2]; xs=[]; ys=[]
+    for hand in hands:
+        for p in hand: xs.append(int(p.x*w)); ys.append(int(p.y*h))
+    if not xs: return None
+    x1=max(0,min(xs)-margin); x2=min(w,max(xs)+margin)
+    y1=max(0,min(ys)-margin); y2=min(h,max(ys)+margin)
+    if x2<=x1 or y2<=y1: return None
+    return cv.resize(frame[y1:y2,x1:x2],IMAGE_SIZE)
+
+def recolectar():
+    label="_".join(input("Etiqueta del sello/jutsu: ").strip().lower().split())
+    if not label: raise ValueError("La etiqueta está vacía.")
+    folder=DATASET/label; folder.mkdir(parents=True,exist_ok=True)
+    nums=[int(p.name.split("_")[-1]) for p in folder.glob("muestra_*") if p.name.split("_")[-1].isdigit()]
+    sample=max(nums,default=0)+1
+    cap=cv.VideoCapture(0)
+    if not cap.isOpened(): raise RuntimeError("No se pudo abrir la cámara.")
+    rows=[]; images=[]; recording=False; frame_id=0
+    start=time.monotonic(); last=-1; sample_start=0
+    try:
+        with crear_detector() as detector:
+            while True:
+                ok,frame=cap.read()
+                if not ok: break
+                frame=cv.flip(frame,1); original=frame.copy()
+                rgb=cv.cvtColor(frame,cv.COLOR_BGR2RGB)
+                image=mp.Image(image_format=mp.ImageFormat.SRGB,data=rgb)
+                ts=max(int((time.monotonic()-start)*1000),last+1); last=ts
+                result=detector.detect_for_video(image,ts)
+                vector=extraer_landmarks(result)
+                if recording and vector is not None:
+                    frame_id+=1; elapsed=int((time.monotonic()-sample_start)*1000)
+                    rows.append([frame_id,elapsed]+vector.tolist())
+                    roi=recortar(original,result.hand_landmarks)
+                    if roi is not None: images.append((frame_id,roi))
+                dibujar(frame,result)
+                cv.putText(frame,f"{label} | {'GRABANDO' if recording else 'ESPERANDO'} | muestra {sample}",(10,30),cv.FONT_HERSHEY_SIMPLEX,.65,(0,255,255),2)
+                cv.putText(frame,"R iniciar | S guardar | Q salir",(10,60),cv.FONT_HERSHEY_SIMPLEX,.6,(255,255,255),2)
+                cv.imshow("Grabador de sellos",frame); key=cv.waitKey(1)&0xff
+                if key==ord("r") and not recording:
+                    recording=True; rows=[]; images=[]; frame_id=0; sample_start=time.monotonic()
+                elif key==ord("s") and recording:
+                    recording=False
+                    guardar_muestra(folder,sample,rows,images)
+                    if rows and images: sample+=1
+                    rows=[]; images=[]
+                elif key==ord("q"):
+                    if recording: guardar_muestra(folder,sample,rows,images)
+                    break
+    finally:
+        cap.release(); cv.destroyAllWindows()
+
+def guardar_muestra(folder,number,rows,images):
+    if not rows or not images:
+        print("Muestra vacía; no se guardó."); return
+    target=folder/f"muestra_{number:03d}"; frames=target/"frames"; frames.mkdir(parents=True,exist_ok=True)
+    with (target/"landmarks.csv").open("w",newline="",encoding="utf-8") as f:
+        writer=csv.writer(f); writer.writerow(["frame","tiempo_ms"]+COLS); writer.writerows(rows)
+    for idx,img in images: cv.imwrite(str(frames/f"frame_{idx:05d}.jpg"),img)
+    print("Muestra guardada:",target)
+
+def dividir_por_muestra(X, y, grupos):
+    rng = np.random.default_rng(SEED)
+    train_idx, val_idx, test_idx = [], [], []
+    for clase in np.unique(y):
+        grupos_clase = np.unique(grupos[y == clase])
+        rng.shuffle(grupos_clase)
+        if len(grupos_clase) < 3:
+            raise ValueError(
+                f"La clase {clase} necesita al menos 3 grabaciones distintas "
+                "para separar train, validación y test sin fuga de datos."
+            )
+        n_test = max(1, round(len(grupos_clase) * 0.15))
+        n_val = max(1, round(len(grupos_clase) * 0.15))
+        if n_test + n_val >= len(grupos_clase):
+            n_test, n_val = 1, 1
+        test_groups = set(grupos_clase[:n_test])
+        val_groups = set(grupos_clase[n_test:n_test+n_val])
+        train_groups = set(grupos_clase[n_test+n_val:])
+        train_idx.extend(i for i,g in enumerate(grupos) if y[i] == clase and g in train_groups)
+        val_idx.extend(i for i,g in enumerate(grupos) if y[i] == clase and g in val_groups)
+        test_idx.extend(i for i,g in enumerate(grupos) if y[i] == clase and g in test_groups)
+    return (X[train_idx], X[val_idx], X[test_idx],
+            y[train_idx], y[val_idx], y[test_idx])
+
+def cargar_landmarks():
+    xs=[]; ys=[]; groups=[]
+    if not DATASET.is_dir(): raise FileNotFoundError(f"No existe {DATASET}")
+    for cls in sorted(p for p in DATASET.iterdir() if p.is_dir()):
+        for sample in cls.glob("muestra_*/landmarks.csv"):
+            df=pd.read_csv(sample)
+            if not all(c in df.columns for c in COLS): continue
+            a=df[COLS].to_numpy(np.float32); valid=np.isfinite(a).all(axis=1)
+            xs.extend(a[valid]); ys.extend([cls.name]*int(valid.sum())); groups.extend([str(sample)]*int(valid.sum()))
+    if not xs or len(set(ys))<2: raise ValueError("Se necesitan datos válidos de al menos dos clases.")
+    return np.asarray(xs,np.float32),np.asarray(ys),np.asarray(groups)
+
+def cargar_imagenes():
+    paths=[]; labels=[]; groups=[]
+    if not DATASET.is_dir(): 
+        raise FileNotFoundError(f"No existe {DATASET}")
+    for cls in sorted(p for p in DATASET.iterdir() if p.is_dir()):
+        for p in cls.glob("muestra_*/frames/*.jpg"): 
+            paths.append(str(p)); labels.append(cls.name); groups.append(str(p.parent.parent))
+    if not paths or len(set(labels))<2: 
+        raise ValueError("Se necesitan imágenes de al menos dos clases.")
+    return np.asarray(paths),np.asarray(labels),np.asarray(groups)    
+
+#Item 3: Redes Neuronales
+
+#Red MLP:
+
+def crear_mlp(n):
+    m=tf.keras.Sequential([tf.keras.Input((N_FEATURES,)),tf.keras.layers.Dense(128,activation="relu"),
+        tf.keras.layers.Dropout(.3),tf.keras.layers.Dense(64,activation="relu"),
+        tf.keras.layers.Dropout(.2),tf.keras.layers.Dense(32,activation="relu"),
+        tf.keras.layers.Dense(n,activation="softmax")])
+    m.compile(optimizer=tf.keras.optimizers.Adam(LR),loss="sparse_categorical_crossentropy",metrics=["accuracy"])
+    return m
+
+def entrenar_mlp():
+    X,labels,groups=cargar_landmarks(); enc=LabelEncoder(); y=enc.fit_transform(labels)
+    a,v,t,ya,yv,yt=dividir_por_muestra(X,y,groups); scaler=StandardScaler()
+    a=scaler.fit_transform(a).astype(np.float32); v=scaler.transform(v).astype(np.float32); t=scaler.transform(t).astype(np.float32)
+    model=crear_mlp(len(enc.classes_)); hist=model.fit(a,ya,validation_data=(v,yv),epochs=40,batch_size=BATCH,
+        callbacks=[tf.keras.callbacks.EarlyStopping(monitor="val_loss",patience=8,restore_best_weights=True),
+                   tf.keras.callbacks.ReduceLROnPlateau(monitor="val_loss",patience=4,factor=.5)],verbose=1)
+    evaluar(model.predict(t,verbose=0).argmax(axis=1),yt,enc,"MLP")
+    OUT.mkdir(parents=True,exist_ok=True); model.save(MLP_FILE); joblib.dump(scaler,SCALER_FILE); joblib.dump(enc,ENCODER_FILE)
+    graficar(hist,"mlp")
+
+#Red CNN:
+
+def cargar_imagen(path,label):
+    raw=tf.io.read_file(path); img=tf.io.decode_jpeg(raw,channels=3)
+    img=tf.image.resize(img,IMAGE_SIZE)/255.0
+    return img,label
+
+def crear_cnn(n):
+    m=tf.keras.Sequential([tf.keras.Input((*IMAGE_SIZE,3)),
+        tf.keras.layers.Conv2D(32,3,padding="same",activation="relu"),tf.keras.layers.MaxPooling2D(),
+        tf.keras.layers.Conv2D(64,3,padding="same",activation="relu"),tf.keras.layers.MaxPooling2D(),
+        tf.keras.layers.Conv2D(128,3,padding="same",activation="relu"),tf.keras.layers.MaxPooling2D(),
+        tf.keras.layers.GlobalAveragePooling2D(),tf.keras.layers.Dense(64,activation="relu"),
+        tf.keras.layers.Dropout(.3),tf.keras.layers.Dense(n,activation="softmax")])
+    m.compile(optimizer=tf.keras.optimizers.Adam(LR),loss="sparse_categorical_crossentropy",metrics=["accuracy"])
+    return m
+
+def entrenar_cnn():
+    paths,labels,groups=cargar_imagenes(); enc=LabelEncoder(); y=enc.fit_transform(labels)
+    a,v,t,ya,yv,yt=dividir_por_muestra(paths,y,groups)
+    def ds(p,l,training=False):
+        d=tf.data.Dataset.from_tensor_slices((p,l))
+        if training: d=d.shuffle(len(p),seed=SEED)
+        return d.map(cargar_imagen,num_parallel_calls=tf.data.AUTOTUNE).batch(BATCH).prefetch(tf.data.AUTOTUNE)
+    train,val,test=ds(a,ya,True),ds(v,yv),ds(t,yt)
+    model=crear_cnn(len(enc.classes_)); hist=model.fit(train,validation_data=val,epochs=EPOCHS,
+        callbacks=[tf.keras.callbacks.EarlyStopping(monitor="val_loss",patience=8,restore_best_weights=True),
+                   tf.keras.callbacks.ReduceLROnPlateau(monitor="val_loss",patience=4,factor=.5)],verbose=1)
+    pred=model.predict(test,verbose=0).argmax(axis=1); evaluar(pred,yt,enc,"CNN")
+    OUT.mkdir(parents=True,exist_ok=True); model.save(CNN_FILE); joblib.dump(enc,OUT/"codificador_cnn.joblib")
+    graficar(hist,"cnn")
+
+#Item 4: Resultados
+
+def evaluar(pred,y,enc,name):
+    print(f"\\n===== {name} =====")
+    print("Accuracy:",accuracy_score(y,pred))
+    print("Precision macro:",precision_score(y,pred,average="macro",zero_division=0))
+    print("Recall macro:",recall_score(y,pred,average="macro",zero_division=0))
+    print("F1 macro:",f1_score(y,pred,average="macro",zero_division=0))
+    print(classification_report(y,pred,labels=np.arange(len(enc.classes_)),target_names=enc.classes_,zero_division=0))
+    OUT.mkdir(parents=True,exist_ok=True)
+    ConfusionMatrixDisplay.from_predictions(y,pred,labels=np.arange(len(enc.classes_)),display_labels=enc.classes_,xticks_rotation=45,cmap="Blues")
+    plt.tight_layout(); plt.savefig(OUT/f"matriz_confusion_{name.lower()}.png",dpi=180); plt.close()
+
+def graficar(hist,name):
+    OUT.mkdir(parents=True,exist_ok=True)
+    for metric in ("loss","accuracy"):
+        plt.figure(figsize=(7,4)); plt.plot(hist.history[metric],label="Entrenamiento")
+        plt.plot(hist.history[f"val_{metric}"],label="Validación")
+        plt.xlabel("Época"); plt.ylabel(metric); plt.legend(); plt.tight_layout()
+        plt.savefig(OUT/f"{metric}_{name}.png",dpi=180); plt.close()
+
+#Bucle Principal
+
+def iniciar():
+    while True:
+        print("\n 1 Recolectar | 2 Entrenar MLP | 3 Entrenar CNN | 4 Entrenar ambos | S Salir")
+        op=input("Opción: ").strip()
+        try:
+            if op=="1": 
+                recolectar()
+            elif op=="2": 
+                entrenar_mlp()
+            elif op=="3": 
+                entrenar_cnn()
+            elif op=="4": 
+                entrenar_mlp(); entrenar_cnn()
+            elif op=="s" or op=="S": 
+                break
+            else: print("Opción no válida.")
+        except (FileNotFoundError,ValueError,RuntimeError) as e: print("Error:",e)
+
+iniciar()

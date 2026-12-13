@@ -3,7 +3,7 @@ import cv2 as cv
 import time
 import csv
 import numpy as np
-import panda as pd
+import pandas as pd
 from pathlib import Path
 from PIL import Image
 import torch
@@ -12,7 +12,7 @@ import tensorflow as tf
 import matplotlib.pyplot as plt
 from torch.utils.data import Dataset, DataLoader
 from torch.nn.utils.rnn import pack_padded_sequence
-from sklearn.model_selection import train_test.split
+from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.utils.class_weight import compute_class_weight
 from sklearn.metrics import (
@@ -175,7 +175,7 @@ options = HandLandmarkerOptions(
     num_hands=2,
     min_hand_detection_confidence=0.4,
     min_hand_presence_confidence=0.4,
-    min_hand_tracking_confidence=0.6
+    min_tracking_confidence=0.6
 )
 
 # CÁMARA
@@ -199,10 +199,7 @@ sample_start_time = 0
 start_time = time.monotonic()
 last_timestamp = -1
 
-
-# --------------------------------
 # BUCLE PRINCIPAL
-# --------------------------------
 
 HAND_CONNECTIONS = [
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -212,7 +209,6 @@ HAND_CONNECTIONS = [
     (13, 17), (17, 18), (18, 19), (19, 20),
     (0, 17),
 ]
-
 
 def grabar(options, sample_number):
     recording = False
@@ -294,7 +290,7 @@ def grabar(options, sample_number):
                 break
 
 
-#Red CNN:
+#Red Neuronal CNN:
 
 def construir_columnas_landmarks():
     columnas = []
@@ -304,16 +300,17 @@ def construir_columnas_landmarks():
                 columnas.append(f"{mano}_{punto}_{coordenada}")
     return columnas
 
-def configurar_entorno(seed=SEED):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+def configurar_entorno(SEED):
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
 
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+        torch.cuda.manual_seed_all(SEED)
 
     dispositivo = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Dispositivo:", dispositivo)
+
     return dispositivo
 
 def ordenar_frames(ruta):
@@ -438,10 +435,7 @@ def separar_dataset(muestras, clases):
     print("Grabaciones de entrenamiento:", len(entrenamiento))
     print("Grabaciones de prueba:", len(prueba))
 
-    if all(
-        sum(m["clase"] == i for m in entrenamiento) == 1
-        for i in range(len(clases))
-    ):
+    if all(um(m["clase"] == i for m in entrenamiento) == 1 for i in range(len(clases))):
         print(
             "\nADVERTENCIA: solo hay una grabación de "
             "entrenamiento por jutsu. El modelo podrá "
@@ -687,16 +681,9 @@ def CNN():
 
     guardar_modelo(modelo, clases, RUTA_MODELO)
 
-#Red MLP:
-
-# 2. CARGAR DATASET
-# ============================================================
+#Red Neuronal MLP:
 
 def cargar_dataset(ruta=ARCHIVO_DATOS):
-    """
-    Carga el CSV con los landmarks y las etiquetas.
-    Cada fila debe tener una etiqueta y 126 características.
-    """
 
     if not ruta.exists():
         raise FileNotFoundError(
@@ -736,19 +723,7 @@ def cargar_dataset(ruta=ARCHIVO_DATOS):
 
     return X, etiquetas
 
-
-# ============================================================
-# 3. PREPROCESAMIENTO
-# ============================================================
-
 def preprocesar_datos(X, etiquetas):
-    """
-    Codifica las etiquetas y divide los datos en:
-    70% entrenamiento, 20% validación y 10% prueba.
-
-    El escalador se ajusta únicamente con entrenamiento.
-    """
-
     codificador = LabelEncoder()
     y = codificador.fit_transform(etiquetas)
 
@@ -797,14 +772,9 @@ def preprocesar_datos(X, etiquetas):
     )
 
 
-# ============================================================
-# 4. CREAR ARQUITECTURA MLP
-# ============================================================
+#ARQUITECTURA MLP
 
 def crear_mlp(num_clases):
-    """
-    Crea una MLP para clasificación multiclase.
-    """
 
     modelo = tf.keras.Sequential([
         tf.keras.Input(shape=(NUM_CARACTERISTICAS,)),
@@ -846,22 +816,9 @@ def crear_mlp(num_clases):
 
     return modelo
 
+#ENTRENAR MLP
 
-# ============================================================
-# 5. ENTRENAR MLP
-# ============================================================
-
-def entrenar_mlp(
-    modelo,
-    X_train,
-    y_train,
-    X_val,
-    y_val
-):
-    """
-    Entrena la MLP con Early Stopping
-    y reducción automática del learning rate.
-    """
+def entrenar_mlp(modelo, X_train, y_train, X_val, y_val):
 
     clases = np.unique(y_train)
 
@@ -903,21 +860,9 @@ def entrenar_mlp(
 
     return historia
 
+#EVALUAR MLP
 
-# ============================================================
-# 6. EVALUAR MLP
-# ============================================================
-
-def evaluar_mlp(
-    modelo,
-    X_test,
-    y_test,
-    codificador
-):
-    """
-    Evalúa el modelo con datos que no fueron usados
-    durante el entrenamiento.
-    """
+def evaluar_mlp(modelo, X_test, y_test, codificador):
 
     probabilidades = modelo.predict(
         X_test,
@@ -994,16 +939,9 @@ def evaluar_mlp(
 
     return metricas
 
-
-# ============================================================
-# 7. GRAFICAR ENTRENAMIENTO
-# ============================================================
+# 7 GRAFICAR ENTRENAMIENTO
 
 def graficar_entrenamiento(historia):
-    """
-    Grafica la pérdida y precisión de entrenamiento
-    y validación.
-    """
 
     RESULTADOS.mkdir(
         parents=True,
@@ -1062,20 +1000,9 @@ def graficar_entrenamiento(historia):
 
     plt.close()
 
+# 8 GUARDAR MODELO Y PREPROCESAMIENTO
 
-# ============================================================
-# 8. GUARDAR MODELO Y PREPROCESAMIENTO
-# ============================================================
-
-def guardar_modelo(
-    modelo,
-    escalador,
-    codificador
-):
-    """
-    Guarda el modelo entrenado, el escalador
-    y el codificador de etiquetas.
-    """
+def guardar_modelo(modelo, escalador, codificador):
 
     RESULTADOS.mkdir(
         parents=True,
@@ -1097,15 +1024,9 @@ def guardar_modelo(
     print("\nModelo y componentes guardados en:")
     print(RESULTADOS.resolve())
 
-
-# ============================================================
-# 9. CARGAR MODELO ENTRENADO
-# ============================================================
+# 9 CARGAR MODELO ENTRENADO
 
 def cargar_modelo():
-    """
-    Recupera el modelo y los objetos de preprocesamiento.
-    """
 
     modelo = tf.keras.models.load_model(
         MODELO_PATH
@@ -1122,20 +1043,9 @@ def cargar_modelo():
     return modelo, escalador, codificador
 
 
-# ============================================================
-# 10. PREDECIR UN JUTSU
-# ============================================================
+# 10 PREDECIR UN JUTSU
 
-def predecir_jutsu(
-    vector_landmarks,
-    modelo,
-    escalador,
-    codificador
-):
-    """
-    Recibe un vector de 126 landmarks y devuelve
-    el sello predicho y su confianza.
-    """
+def predecir_jutsu(vector_landmarks, modelo, escalador, codificador):
 
     vector = np.asarray(
         vector_landmarks,
@@ -1167,10 +1077,7 @@ def predecir_jutsu(
 
     return sello, confianza
 
-
-# ============================================================
-# 11. PROGRAMA PRINCIPAL DE ENTRENAMIENTO
-# ============================================================
+# 11 PROGRAMA PRINCIPAL DE ENTRENAMIENTO
 
 def MLP():
 
