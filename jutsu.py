@@ -8,8 +8,23 @@ from pathlib import Path
 from PIL import Image
 import torch
 import torch.nn as nn
+import tensorflow as tf
+import matplotlib.pyplot as plt
 from torch.utils.data import Dataset, DataLoader
 from torch.nn.utils.rnn import pack_padded_sequence
+from sklearn.model_selection import train_test.split
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.utils.class_weight import compute_class_weight
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    ConfusionMatrixDisplay,
+    classification_report
+)
+import joblib
+
 
 # CONFIGURACIÓN
 
@@ -650,7 +665,7 @@ def guardar_modelo(modelo, clases, ruta_modelo=RUTA_MODELO):
     )
     print("\nModelo guardado en:", ruta_modelo)
 
-def main():
+def CNN():
     dispositivo = configurar_entorno(SEED)
     muestras, clases = cargar_dataset(RUTA_DATASET)
 
@@ -671,6 +686,536 @@ def main():
     evaluar(modelo, loader_test, clases, dispositivo)
 
     guardar_modelo(modelo, clases, RUTA_MODELO)
+
+#Red MLP:
+
+# 2. CARGAR DATASET
+# ============================================================
+
+def cargar_dataset(ruta=ARCHIVO_DATOS):
+    """
+    Carga el CSV con los landmarks y las etiquetas.
+    Cada fila debe tener una etiqueta y 126 características.
+    """
+
+    if not ruta.exists():
+        raise FileNotFoundError(
+            f"No se encontró el archivo: {ruta}"
+        )
+
+    datos = pd.read_csv(ruta)
+
+    if "etiqueta" not in datos.columns:
+        raise ValueError(
+            "El CSV debe contener una columna llamada 'etiqueta'."
+        )
+
+    X = datos.drop(columns=["etiqueta"]).to_numpy(
+        dtype=np.float32
+    )
+
+    etiquetas = datos["etiqueta"].astype(str).to_numpy()
+
+    if X.shape[1] != NUM_CARACTERISTICAS:
+        raise ValueError(
+            f"Se esperaban {NUM_CARACTERISTICAS} características, "
+            f"pero se encontraron {X.shape[1]}."
+        )
+
+    if not np.isfinite(X).all():
+        raise ValueError("Hay valores no válidos en el dataset.")
+
+    if len(np.unique(etiquetas)) < 2:
+        raise ValueError(
+            "Se necesitan al menos dos clases para entrenar."
+        )
+
+    print("Cantidad de ejemplos:", len(X))
+    print("Cantidad de características:", X.shape[1])
+    print("Clases:", np.unique(etiquetas))
+
+    return X, etiquetas
+
+
+# ============================================================
+# 3. PREPROCESAMIENTO
+# ============================================================
+
+def preprocesar_datos(X, etiquetas):
+    """
+    Codifica las etiquetas y divide los datos en:
+    70% entrenamiento, 20% validación y 10% prueba.
+
+    El escalador se ajusta únicamente con entrenamiento.
+    """
+
+    codificador = LabelEncoder()
+    y = codificador.fit_transform(etiquetas)
+
+    indices = np.arange(len(y))
+
+    idx_train, idx_aux = train_test_split(
+        indices,
+        test_size=0.30,
+        stratify=y,
+        random_state=SEED
+    )
+
+    idx_val, idx_test = train_test_split(
+        idx_aux,
+        test_size=1/3,
+        stratify=y[idx_aux],
+        random_state=SEED
+    )
+
+    escalador = StandardScaler()
+
+    X_train = escalador.fit_transform(
+        X[idx_train]
+    ).astype(np.float32)
+
+    X_val = escalador.transform(
+        X[idx_val]
+    ).astype(np.float32)
+
+    X_test = escalador.transform(
+        X[idx_test]
+    ).astype(np.float32)
+
+    y_train = y[idx_train]
+    y_val = y[idx_val]
+    y_test = y[idx_test]
+
+    print("Train:", len(X_train))
+    print("Validación:", len(X_val))
+    print("Test:", len(X_test))
+
+    return (
+        X_train, X_val, X_test,
+        y_train, y_val, y_test,
+        escalador, codificador
+    )
+
+
+# ============================================================
+# 4. CREAR ARQUITECTURA MLP
+# ============================================================
+
+def crear_mlp(num_clases):
+    """
+    Crea una MLP para clasificación multiclase.
+    """
+
+    modelo = tf.keras.Sequential([
+        tf.keras.Input(shape=(NUM_CARACTERISTICAS,)),
+
+        tf.keras.layers.Dense(
+            128,
+            activation="relu"
+        ),
+
+        tf.keras.layers.Dropout(0.30),
+
+        tf.keras.layers.Dense(
+            64,
+            activation="relu"
+        ),
+
+        tf.keras.layers.Dropout(0.20),
+
+        tf.keras.layers.Dense(
+            32,
+            activation="relu"
+        ),
+
+        tf.keras.layers.Dense(
+            num_clases,
+            activation="softmax"
+        )
+    ])
+
+    modelo.compile(
+        optimizer=tf.keras.optimizers.Adam(
+            learning_rate=1e-3
+        ),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"]
+    )
+
+    modelo.summary()
+
+    return modelo
+
+
+# ============================================================
+# 5. ENTRENAR MLP
+# ============================================================
+
+def entrenar_mlp(
+    modelo,
+    X_train,
+    y_train,
+    X_val,
+    y_val
+):
+    """
+    Entrena la MLP con Early Stopping
+    y reducción automática del learning rate.
+    """
+
+    clases = np.unique(y_train)
+
+    pesos = compute_class_weight(
+        class_weight="balanced",
+        classes=clases,
+        y=y_train
+    )
+
+    class_weights = {
+        int(clase): float(peso)
+        for clase, peso in zip(clases, pesos)
+    }
+
+    parada = tf.keras.callbacks.EarlyStopping(
+        monitor="val_loss",
+        patience=15,
+        min_delta=1e-4,
+        restore_best_weights=True
+    )
+
+    scheduler = tf.keras.callbacks.ReduceLROnPlateau(
+        monitor="val_loss",
+        factor=0.5,
+        patience=5,
+        min_lr=1e-6
+    )
+
+    historia = modelo.fit(
+        X_train,
+        y_train,
+        validation_data=(X_val, y_val),
+        epochs=EPOCAS,
+        batch_size=BATCH_SIZE,
+        class_weight=class_weights,
+        callbacks=[parada, scheduler],
+        verbose=1
+    )
+
+    return historia
+
+
+# ============================================================
+# 6. EVALUAR MLP
+# ============================================================
+
+def evaluar_mlp(
+    modelo,
+    X_test,
+    y_test,
+    codificador
+):
+    """
+    Evalúa el modelo con datos que no fueron usados
+    durante el entrenamiento.
+    """
+
+    probabilidades = modelo.predict(
+        X_test,
+        verbose=0
+    )
+
+    y_pred = np.argmax(
+        probabilidades,
+        axis=1
+    )
+
+    nombres = codificador.classes_
+
+    metricas = {
+        "accuracy": accuracy_score(y_test, y_pred),
+        "precision_macro": precision_score(
+            y_test, y_pred,
+            average="macro",
+            zero_division=0
+        ),
+        "recall_macro": recall_score(
+            y_test, y_pred,
+            average="macro",
+            zero_division=0
+        ),
+        "f1_macro": f1_score(
+            y_test, y_pred,
+            average="macro",
+            zero_division=0
+        )
+    }
+
+    print("\n===== MÉTRICAS MLP =====")
+
+    for nombre, valor in metricas.items():
+        print(f"{nombre}: {valor:.4f}")
+
+    print("\nReporte de clasificación:")
+
+    print(
+        classification_report(
+            y_test,
+            y_pred,
+            labels=np.arange(len(nombres)),
+            target_names=nombres,
+            zero_division=0
+        )
+    )
+
+    RESULTADOS.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    ConfusionMatrixDisplay.from_predictions(
+        y_test,
+        y_pred,
+        labels=np.arange(len(nombres)),
+        display_labels=nombres,
+        xticks_rotation=45,
+        cmap="Blues",
+        colorbar=False
+    )
+
+    plt.title("Matriz de confusión - MLP")
+    plt.tight_layout()
+
+    plt.savefig(
+        RESULTADOS / "matriz_confusion.png",
+        dpi=180
+    )
+
+    plt.close()
+
+    return metricas
+
+
+# ============================================================
+# 7. GRAFICAR ENTRENAMIENTO
+# ============================================================
+
+def graficar_entrenamiento(historia):
+    """
+    Grafica la pérdida y precisión de entrenamiento
+    y validación.
+    """
+
+    RESULTADOS.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    plt.figure(figsize=(8, 4))
+
+    plt.plot(
+        historia.history["loss"],
+        label="Entrenamiento"
+    )
+
+    plt.plot(
+        historia.history["val_loss"],
+        label="Validación"
+    )
+
+    plt.xlabel("Época")
+    plt.ylabel("Pérdida")
+    plt.title("Pérdida durante el entrenamiento")
+    plt.legend()
+    plt.grid(alpha=0.2)
+    plt.tight_layout()
+
+    plt.savefig(
+        RESULTADOS / "curvas_perdida.png",
+        dpi=180
+    )
+
+    plt.close()
+
+    plt.figure(figsize=(8, 4))
+
+    plt.plot(
+        historia.history["accuracy"],
+        label="Entrenamiento"
+    )
+
+    plt.plot(
+        historia.history["val_accuracy"],
+        label="Validación"
+    )
+
+    plt.xlabel("Época")
+    plt.ylabel("Accuracy")
+    plt.title("Precisión durante el entrenamiento")
+    plt.legend()
+    plt.grid(alpha=0.2)
+    plt.tight_layout()
+
+    plt.savefig(
+        RESULTADOS / "curvas_accuracy.png",
+        dpi=180
+    )
+
+    plt.close()
+
+
+# ============================================================
+# 8. GUARDAR MODELO Y PREPROCESAMIENTO
+# ============================================================
+
+def guardar_modelo(
+    modelo,
+    escalador,
+    codificador
+):
+    """
+    Guarda el modelo entrenado, el escalador
+    y el codificador de etiquetas.
+    """
+
+    RESULTADOS.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    modelo.save(MODELO_PATH)
+
+    joblib.dump(
+        escalador,
+        ESCALADOR_PATH
+    )
+
+    joblib.dump(
+        codificador,
+        CODIFICADOR_PATH
+    )
+
+    print("\nModelo y componentes guardados en:")
+    print(RESULTADOS.resolve())
+
+
+# ============================================================
+# 9. CARGAR MODELO ENTRENADO
+# ============================================================
+
+def cargar_modelo():
+    """
+    Recupera el modelo y los objetos de preprocesamiento.
+    """
+
+    modelo = tf.keras.models.load_model(
+        MODELO_PATH
+    )
+
+    escalador = joblib.load(
+        ESCALADOR_PATH
+    )
+
+    codificador = joblib.load(
+        CODIFICADOR_PATH
+    )
+
+    return modelo, escalador, codificador
+
+
+# ============================================================
+# 10. PREDECIR UN JUTSU
+# ============================================================
+
+def predecir_jutsu(
+    vector_landmarks,
+    modelo,
+    escalador,
+    codificador
+):
+    """
+    Recibe un vector de 126 landmarks y devuelve
+    el sello predicho y su confianza.
+    """
+
+    vector = np.asarray(
+        vector_landmarks,
+        dtype=np.float32
+    ).reshape(1, -1)
+
+    if vector.shape[1] != NUM_CARACTERISTICAS:
+        raise ValueError(
+            "La predicción necesita exactamente 126 características."
+        )
+
+    if not np.isfinite(vector).all():
+        raise ValueError("El vector contiene valores no válidos.")
+
+    vector = escalador.transform(vector)
+
+    probabilidades = modelo.predict(
+        vector,
+        verbose=0
+    )[0]
+
+    indice = int(np.argmax(probabilidades))
+
+    sello = codificador.inverse_transform(
+        [indice]
+    )[0]
+
+    confianza = float(probabilidades[indice])
+
+    return sello, confianza
+
+
+# ============================================================
+# 11. PROGRAMA PRINCIPAL DE ENTRENAMIENTO
+# ============================================================
+
+def MLP():
+
+    # Cargar ejemplos
+    X, etiquetas = cargar_dataset()
+
+    # Preprocesar
+    (
+        X_train, X_val, X_test,
+        y_train, y_val, y_test,
+        escalador, codificador
+    ) = preprocesar_datos(X, etiquetas)
+
+    # Crear arquitectura
+    modelo = crear_mlp(
+        num_clases=len(codificador.classes_)
+    )
+
+    # Entrenar
+    historia = entrenar_mlp(
+        modelo,
+        X_train,
+        y_train,
+        X_val,
+        y_val
+    )
+
+    # Evaluar
+    evaluar_mlp(
+        modelo,
+        X_test,
+        y_test,
+        codificador
+    )
+
+    # Graficar
+    graficar_entrenamiento(historia)
+
+    # Guardar
+    guardar_modelo(
+        modelo,
+        escalador,
+        codificador
+    )
+
 
 #Parametros:
 
@@ -694,4 +1239,4 @@ cv.destroyAllWindows()
 
 
 if __name__ == "__main__":
-    main()
+    CNN()
