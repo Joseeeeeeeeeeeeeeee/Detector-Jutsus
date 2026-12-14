@@ -1,5 +1,26 @@
+# Ignorar todos los archivos y carpetas de la raíz
+/*
+
+# Código definitivo
+!/jutsu_final.py
+
+# Modelo preentrenado
+!/jutsu.task
+
+# Dataset definitivo
+!/dataset_propio/
+
+# Resultados definitivos
+!/resultados_combinado_v1/
+
+# Documentación y dependencias
+!/README.md
+!/requirements.txt
+!/.gitignore
+!/LICENSE
+
+# Archivos temporales
 __pycache__/
 *.pyc
-venv/
-.venv/
-.env
+.DS_Store
+Thumbs.db
