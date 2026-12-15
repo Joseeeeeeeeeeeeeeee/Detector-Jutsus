@@ -80,10 +80,7 @@ MLP_HOG_DATOS = RESULTADOS / "datos_mlp_hog.joblib"
 MLP_GEOMETRIA_FILE = RESULTADOS / "modelo_mlp_geometria.keras"
 MLP_GEOMETRIA_DATOS = RESULTADOS / "datos_mlp_geometria.joblib"
 
-CLAHE = cv.createCLAHE(
-    clipLimit=2.0,
-    tileGridSize=(8, 8)
-)
+CLAHE = cv.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
 SELLOS = [
     ("dragon", 5, 29),
@@ -115,6 +112,134 @@ SELLOS_NELSON = [
     ("hare", 290, 309),
     ("boar", 315, 330),
 ]
+
+#Grabar nuevo jutsu:
+def siguiente_muestra(sello):
+    carpeta_sello = DATASET / sello
+    carpeta_sello.mkdir(parents=True, exist_ok=True)
+    numero = 1
+    while (carpeta_sello / f"muestra_{numero:03d}").exists():
+        numero += 1
+    return f"muestra_{numero:03d}"
+
+
+def recolectar_camara():
+    sello = input("Nombre del nuevo jutsu o sello: ").strip().lower().replace(" ", "_")
+    if not sello:
+        print("Debes ingresar un nombre válido.")
+        return
+
+    muestra = siguiente_muestra(sello)
+
+    cap = cv.VideoCapture(0)
+    if not cap.isOpened():
+        raise RuntimeError("Error al abrir la cámara")
+
+    cv.namedWindow("Recolector de Jutsus", cv.WINDOW_NORMAL)
+    cv.resizeWindow("Recolector de Jutsus", 1000, 700)
+
+    grabando = False
+    registros = []
+    numero_frame = 0
+    ultimo_slot = -1
+    inicio_grabacion = 0.0
+    inicio_sesion = time.monotonic()
+    ultimo_timestamp = -1
+
+    print(f"Preparado para grabar '{sello}' en {muestra}.")
+    print("Controles -> [r]: iniciar grabación | [s]: guardar muestra | [q]: salir")
+
+    try:
+        with crear_detector() as detector:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    print("No se pudo leer fotograma de la cámara.")
+                    break
+
+                frame_limpio = frame.copy()
+                rgb = cv.cvtColor(frame, cv.COLOR_BGR2RGB)
+                imagen = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+                timestamp = max(
+                    int((time.monotonic() - inicio_sesion) * 1000),
+                    ultimo_timestamp + 1
+                )
+                ultimo_timestamp = timestamp
+
+                result = detector.detect_for_video(imagen, timestamp)
+                limites = limites_roi(frame_limpio, result.hand_landmarks)
+
+                if grabando:
+                    segundos_muestra = time.monotonic() - inicio_grabacion
+                    slot = int(segundos_muestra * FPS_EXTRACCION)
+
+                    if slot > ultimo_slot:
+                        vector = extraer_landmarks(result)
+                        if vector is not None and limites is not None:
+                            roi = recortar(frame_limpio, limites)
+                            tiempo_ms = int(segundos_muestra * 1000)
+                            registros.append((numero_frame, tiempo_ms, vector, roi))
+                            numero_frame += 1
+                            ultimo_slot = slot
+
+                dibujar(frame, result)
+                if limites is not None:
+                    x1, y1, x2, y2 = limites
+                    color_caja = (0, 255, 0) if grabando else (255, 255, 0)
+                    cv.rectangle(frame, (x1, y1), (x2 - 1, y2 - 1), color_caja, 2)
+
+                estado = "GRABANDO" if grabando else "ESPERA"
+                cv.putText(
+                    frame,
+                    f"Jutsu: {sello} ({muestra}) | Estado: {estado} | Capturas: {len(registros)}",
+                    (15, 30),
+                    cv.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 255, 0) if grabando else (255, 255, 0),
+                    2
+                )
+                cv.putText(
+                    frame,
+                    "Manos detectadas: "
+                    f"{len(result.hand_landmarks)}/2 | [r] Grabar  [s] Guardar  [q] Salir",
+                    (15, 62),
+                    cv.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    (255, 255, 255),
+                    2
+                )
+
+                cv.imshow("Recolector de Jutsus", frame)
+                key = cv.waitKey(1) & 0xFF
+
+                if key == ord("r") and not grabando:
+                    grabando = True
+                    registros = []
+                    numero_frame = 0
+                    ultimo_slot = -1
+                    inicio_grabacion = time.monotonic()
+                    print("Grabación iniciada...")
+
+                elif key == ord("s") and grabando:
+                    grabando = False
+                    if registros:
+                        guardar_muestra(sello, registros, muestra=muestra)
+                        muestra = siguiente_muestra(sello)
+                    else:
+                        print("No se guardó la muestra: no hubo frames válidos con 2 manos.")
+                    registros = []
+
+                elif key == ord("q"):
+                    if grabando and registros:
+                        guardar_muestra(sello, registros, muestra=muestra)
+                    break
+    finally:
+        cap.release()
+        cv.destroyAllWindows()
+
+
+
 
 # Carga del modelo preentrenado MediaPipe
 def crear_detector():
@@ -808,11 +933,7 @@ def guardar_muestra(sello, registros, muestra="muestra_001"):
     print(f"{sello}: {len(registros)} pares guardados")
 
 # Procesamiento del video original
-def procesar_video(
-    video=VIDEO,
-    sellos=SELLOS,
-    muestra="muestra_001"
-):
+def procesar_video(video=VIDEO, sellos=SELLOS, muestra="muestra_001"):
 
     pendientes = []
 
@@ -1353,15 +1474,7 @@ def crear_mlp(n_clases, n_caracteristicas=126):
     return modelo
 
 # Entrenamiento de la red neuronal MLP
-def entrenar_mlp(
-    X_mlp,
-    y,
-    train,
-    val,
-    archivo_modelo=MLP_FILE,
-    archivo_datos=MLP_DATOS,
-    nombre_historial="historial_mlp.csv"
-):
+def entrenar_mlp(X_mlp, y, train, val, archivo_modelo=MLP_FILE, archivo_datos=MLP_DATOS, nombre_historial="historial_mlp.csv"):
 
     tf.keras.utils.set_random_seed(SEED)
 
@@ -1488,10 +1601,7 @@ def entrenar_mlp(
     return modelo, historial
 
 # Carga del modelo MLP entrenado
-def cargar_mlp(
-    archivo_modelo=MLP_FILE,
-    archivo_datos=MLP_DATOS
-):
+def cargar_mlp(archivo_modelo=MLP_FILE, archivo_datos=MLP_DATOS):
 
     modelo = tf.keras.models.load_model(
         archivo_modelo
@@ -1512,13 +1622,7 @@ def cargar_mlp(
     return modelo, escalador, clases
 
 # Predicción de sellos mediante la MLP
-def predecir_mlp(
-    result,
-    modelo,
-    escalador,
-    clases,
-    usar_geometria=False
-):
+def predecir_mlp(result, modelo, escalador, clases, usar_geometria=False):
 
     vector = extraer_landmarks(result)
 
@@ -1561,7 +1665,7 @@ def predecir_mlp(
 
     return sello, confianza
 
-# Arquitectura de la red neuronal CNN
+# Arquitectura de la red neuronal CNN:
 def crear_cnn(n_clases, canales=3):
 
     modelo = tf.keras.Sequential([
@@ -1622,7 +1726,7 @@ def crear_cnn(n_clases, canales=3):
 
     return modelo
 
-# Entrenamiento de la red neuronal CNN
+# Entrenamiento de la red neuronal CNN:
 def entrenar_cnn(
     X_cnn,
     y,
@@ -1860,18 +1964,7 @@ def evaluar_modelo(y_real, y_pred, clases, nombre):
     plt.close(fig)
 
 # Comparación de ambas redes sobre los mismos datos
-def evaluar_redes(
-    modelo,
-    escalador,
-    clases,
-    modelo_cnn,
-    clases_cnn,
-    X_mlp,
-    X_cnn,
-    y,
-    indices,
-    conjunto="validacion"
-):
+def evaluar_redes(modelo, escalador, clases, modelo_cnn, clases_cnn, X_mlp, X_cnn, y, indices, conjunto="validacion"):
 
     y_real = y[indices]
 
@@ -2323,14 +2416,7 @@ def graficar_resultados():
         graficar_historial(archivo, nombre)
 
 # Visualización de la cámara en tiempo real
-def camara(
-    modelo,
-    escalador,
-    clases,
-    modelo_cnn,
-    clases_cnn,
-    usar_geometria=False
-):
+def camara(modelo, escalador, clases, modelo_cnn, clases_cnn, usar_geometria=False):
 
     cap = cv.VideoCapture(0)
 
@@ -2522,75 +2608,38 @@ def ejecutar_experimentos():
     X_mlp_normalizado = preprocesar_landmarks(X_mlp)
 
     # Particion temporal por grabacion
-    train, val, test = dividir_dataset_combinado(
-        y,
-        grupos
-    )
+    train, val, test = dividir_dataset_combinado(y, grupos)
 
     # Procesamiento mediante Canny
-    X_cnn_canny = preprocesar_canny(
-        X_cnn_clahe
-    )
+    X_cnn_canny = preprocesar_canny(X_cnn_clahe)
 
     # Comparación visual
-    visualizar_canny(
-        X_cnn,
-        X_cnn_clahe,
-        y,
-        train
-    )
+    visualizar_canny(X_cnn, X_cnn_clahe, y, train)
 
     # Procesamiento mediante Sobel
-    X_cnn_sobel = preprocesar_sobel(
-        X_cnn_clahe
-    )
+    X_cnn_sobel = preprocesar_sobel(X_cnn_clahe)
 
     # Comparación visual
-    visualizar_sobel(
-        X_cnn,
-        X_cnn_clahe,
-        y,
-        train
-    )
+    visualizar_sobel(X_cnn, X_cnn_clahe, y, train)
 
     # Procesamiento mediante HOG
-    X_mlp_hog = preprocesar_hog(
-        X_cnn_clahe,
-        X_mlp_normalizado
-    )
+    X_mlp_hog = preprocesar_hog(X_cnn_clahe, X_mlp_normalizado)
 
     # Comparación visual
-    visualizar_hog(
-        X_cnn,
-        X_cnn_clahe,
-        y,
-        train
-    )
+    visualizar_hog(X_cnn, X_cnn_clahe, y, train)
 
     # Extracción de características geométricas
-    X_mlp_geometria = preprocesar_geometria(
-        X_mlp_normalizado
-    )
+    X_mlp_geometria = preprocesar_geometria(X_mlp_normalizado)
 
     # Entrenar MLP si no existe
     if not MLP_FILE.is_file() or not MLP_DATOS.is_file():
 
-        entrenar_mlp(
-            X_mlp_normalizado,
-            y,
-            train,
-            val
-        )
+        entrenar_mlp(X_mlp_normalizado, y, train, val)
 
     # Entrenar CNN si no existe
     if not CNN_FILE.is_file() or not CNN_DATOS.is_file():
 
-        entrenar_cnn(
-            X_cnn_clahe,
-            y,
-            train,
-            val
-        )
+        entrenar_cnn(X_cnn_clahe, y, train, val)
 
     # Cargar ambas redes neuronales
     modelo, escalador, clases = cargar_mlp()
@@ -2611,20 +2660,10 @@ def ejecutar_experimentos():
     )
 
     # Comparación experimental sin CLAHE
-    experimento_sin_clahe(
-        X_cnn,
-        y,
-        train,
-        val
-    )
+    experimento_sin_clahe(X_cnn, y, train, val)
 
     # Comparación experimental sin normalización
-    experimento_sin_normalizacion(
-        X_mlp,
-        y,
-        train,
-        val
-    )
+    experimento_sin_normalizacion(X_mlp, y, train, val)
 
     # Evaluación final sobre el conjunto de prueba
 #    evaluar_redes(
@@ -2641,36 +2680,16 @@ def ejecutar_experimentos():
 #    )
 
     # Comparación experimental con Canny
-    experimento_canny(
-        X_cnn_canny,
-        y,
-        train,
-        val
-    )
+    experimento_canny(X_cnn_canny, y, train, val)
 
     # Comparación experimental con Sobel
-    experimento_sobel(
-        X_cnn_sobel,
-        y,
-        train,
-        val
-    )
+    experimento_sobel(X_cnn_sobel, y, train, val)
 
     # Comparación experimental con HOG
-    experimento_hog(
-        X_mlp_hog,
-        y,
-        train,
-        val
-    )
+    experimento_hog(X_mlp_hog, y, train, val)
 
     # Comparación experimental con geometría
-    experimento_geometria(
-        X_mlp_geometria,
-        y,
-        train,
-        val
-    )
+    experimento_geometria(X_mlp_geometria, y, train, val)
 
     # Generación de curvas de aprendizaje
     graficar_resultados()
@@ -2765,6 +2784,7 @@ def evaluar_modelos_finales():
 
     print("\n----- EVALUACION FINAL COMPLETADA -----")
 
+
 # Ejecución principal del programa
 if __name__ == "__main__":
 
@@ -2774,43 +2794,37 @@ if __name__ == "__main__":
         ejecutar_experimentos()
 
     # Selección de la MLP
-    if USAR_GEOMETRIA:
+    while True:
+        print("¿Que desea?, Elija una opcion:")
+        print("\n (1) Recolectar | (2) MLP y CNN | (s) Salir")
+        op=input("Opcion: ").strip().lower()
+        if op=="s":
+            break
+        try:
+            if op=="1":
+                recolectar_camara()
+            elif op=="2":
+                if USAR_GEOMETRIA:
+                    modelo, escalador, clases = cargar_mlp(MLP_GEOMETRIA_FILE, MLP_GEOMETRIA_DATOS)
+                    print("\nMLP seleccionada: GEOMETRIA")
+                else:
+                    modelo, escalador, clases = cargar_mlp()
+                    print("\nMLP seleccionada: ORIGINAL")
 
-        modelo, escalador, clases = cargar_mlp(
-            MLP_GEOMETRIA_FILE,
-            MLP_GEOMETRIA_DATOS
-        )
+                if USAR_CANNY:
+                    modelo_cnn, clases_cnn = cargar_cnn(CNN_CANNY_FILE, CNN_CANNY_DATOS)
+                    print("\nCNN seleccionada: CLAHE + CANNY")
+                else:
+                    modelo_cnn, clases_cnn = cargar_cnn()
+                    print("\nCNN seleccionada: CLAHE")
 
-        print("\nMLP seleccionada: GEOMETRIA")
-
-    else:
-
-        modelo, escalador, clases = cargar_mlp()
-
-        print("\nMLP seleccionada: ORIGINAL")
-
-    # Selección de la CNN
-    if USAR_CANNY:
-
-        modelo_cnn, clases_cnn = cargar_cnn(
-            CNN_CANNY_FILE,
-            CNN_CANNY_DATOS
-        )
-
-        print("\nCNN seleccionada: CLAHE + CANNY")
-
-    else:
-
-        modelo_cnn, clases_cnn = cargar_cnn()
-
-        print("\nCNN seleccionada: CLAHE")
-
-    # Reconocimiento en tiempo real
-    camara(
-        modelo,
-        escalador,
-        clases,
-        modelo_cnn,
-        clases_cnn,
-        usar_geometria=USAR_GEOMETRIA
-    )
+                # Reconocimiento en tiempo real
+                camara(modelo, escalador, clases, modelo_cnn, clases_cnn, usar_geometria=USAR_GEOMETRIA)
+            else: 
+                print("Opcion invalida")
+        except KeyboardInterrupt:
+            print("\nInterrupcion detectada. Saliendo...")
+            break
+        except (FileNotFoundError,ValueError,RuntimeError) as e: 
+            print("Error:",e)
+            break
